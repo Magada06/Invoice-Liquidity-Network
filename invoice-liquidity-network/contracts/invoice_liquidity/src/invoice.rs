@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env};
+use soroban_sdk::{contracttype, Address, Env, Vec};
 
 // ----------------------------------------------------------------
 // Status enum — tracks the lifecycle of every invoice
@@ -29,6 +29,7 @@ pub struct Invoice {
     pub status:        InvoiceStatus,
     pub funder:        Option<Address>, // set when an LP funds the invoice
     pub funded_at:     Option<u64>,     // ledger timestamp when funding occurred
+    pub token:         Address,         // token used for this invoice (USDC, XLM SAC, etc.)
 }
 
 // ----------------------------------------------------------------
@@ -37,9 +38,10 @@ pub struct Invoice {
 
 #[contracttype]
 pub enum StorageKey {
-    Invoice(u64),   // Invoice by ID
-    InvoiceCount,   // auto-increment counter for IDs
-    Token,          // USDC token address
+    Invoice(u64),    // Invoice by ID
+    InvoiceCount,    // auto-increment counter for IDs
+    Token,           // legacy single token address (kept for migration)
+    ApprovedTokens,  // Vec<Address> of approved token addresses
 }
 
 // ----------------------------------------------------------------
@@ -80,4 +82,14 @@ pub fn next_invoice_id(env: &Env) -> u64 {
         .persistent()
         .set(&StorageKey::InvoiceCount, &next);
     next
+}
+
+/// Check whether a token address is in the approved list
+pub fn is_approved_token(env: &Env, token: &Address) -> bool {
+    let tokens: Vec<Address> = env
+        .storage()
+        .instance()
+        .get(&StorageKey::ApprovedTokens)
+        .unwrap_or_else(|| Vec::new(env));
+    tokens.contains(token)
 }

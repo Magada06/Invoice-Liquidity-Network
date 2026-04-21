@@ -6,12 +6,12 @@ mod invoice;
 use soroban_sdk::{
     contract, contractimpl,
     token::Client as TokenClient,
-    Address, Env,
+    Address, Env, Vec,
 };
 
 use errors::ContractError;
 use invoice::{
-    invoice_exists, load_invoice, next_invoice_id, save_invoice,
+    invoice_exists, is_approved_token, load_invoice, next_invoice_id, save_invoice,
     Invoice, InvoiceStatus, StorageKey,
 };
 
@@ -24,13 +24,14 @@ impl InvoiceLiquidityContract {
     // ----------------------------------------------------------------
     // initialize
     //
-    // Called once by the deployer to set the USDC token address.
+    // Called once by the deployer. Accepts a list of approved token
+    // addresses (e.g. USDC SAC, EURC SAC, XLM SAC).
     // ----------------------------------------------------------------
-    pub fn initialize(env: Env, token: Address) -> Result<(), ContractError> {
-        if env.storage().instance().has(&StorageKey::Token) {
+    pub fn initialize(env: Env, tokens: Vec<Address>) -> Result<(), ContractError> {
+        if env.storage().instance().has(&StorageKey::ApprovedTokens) {
             return Err(ContractError::Unauthorized); // already initialized
         }
-        env.storage().instance().set(&StorageKey::Token, &token);
+        env.storage().instance().set(&StorageKey::ApprovedTokens, &tokens);
         Ok(())
     }
 
@@ -38,10 +39,7 @@ impl InvoiceLiquidityContract {
     // submit_invoice
     //
     // Called by a freelancer to register an unpaid invoice.
-    // No funds move at this stage — the invoice sits as Pending
-    // until a liquidity provider funds it.
-    //
-    // Returns the new invoice ID.
+    // The caller specifies which approved token the invoice is in.
     // ----------------------------------------------------------------
     pub fn submit_invoice(
         env:           Env,
@@ -49,31 +47,28 @@ impl InvoiceLiquidityContract {
         payer:         Address,
         amount:        i128,
         due_date:      u64,
-        discount_rate: u32,   // basis points, max 5000 (= 50%)
+        discount_rate: u32,
+        token:         Address,
     ) -> Result<u64, ContractError> {
 
-        // Require the freelancer's signature — they must authorise submission
         freelancer.require_auth();
-
-        // --- Validation ---
 
         if amount <= 0 {
             return Err(ContractError::InvalidAmount);
         }
 
-        // Cap discount at 50% (5000 basis points) — anything higher is
-        // predatory and almost certainly a mistake
         if discount_rate == 0 || discount_rate > 5_000 {
             return Err(ContractError::InvalidDiscountRate);
         }
 
-        // due_date must be in the future
         let now = env.ledger().timestamp();
         if due_date <= now {
             return Err(ContractError::InvalidDueDate);
         }
 
-        // --- Build and persist the invoice ---
+        if !is_approved_token(&env, &token) {
+            return Err(ContractError::UnapprovedToken);
+        }
 
         let id = next_invoice_id(&env);
 
@@ -84,14 +79,14 @@ impl InvoiceLiquidityContract {
             amount,
             due_date,
             discount_rate,
-            status:     InvoiceStatus::Pending,
-            funder:     None,
-            funded_at:  None,
+            status:    InvoiceStatus::Pending,
+            funder:    None,
+            funded_at: None,
+            token,
         };
 
         save_invoice(&env, &invoice);
 
-        // Emit event so indexers and frontends can track submissions
         env.events().publish(
             (soroban_sdk::symbol_short!("submitted"),),
             id,
@@ -103,14 +98,8 @@ impl InvoiceLiquidityContract {
     // ----------------------------------------------------------------
     // fund_invoice
     //
-    // Called by a liquidity provider to fund a Pending invoice.
-    //
-    // The LP sends the full invoice amount in USDC to this contract.
-    // The contract immediately forwards (amount - discount) to the
-    // freelancer, keeping the discount in escrow.
-    //
-    // When mark_paid is called, the full amount is released to the LP —
-    // they earn the discount spread as yield.
+    // LP funds a Pending invoice using the token specified on the invoice.
+    // Supports XLM SAC — no manual wrapping required.
     // ----------------------------------------------------------------
     pub fn fund_invoice(
         env:        Env,
@@ -130,15 +119,8 @@ impl InvoiceLiquidityContract {
             InvoiceStatus::Funded    => return Err(ContractError::AlreadyFunded),
             InvoiceStatus::Paid      => return Err(ContractError::AlreadyPaid),
             InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Pending   => {} // all good, continue
+            InvoiceStatus::Pending   => {}
         }
-
-        // --- Calculate payout amounts ---
-        //
-        // discount_rate is in basis points (1/100 of a percent)
-        // discount_amount = amount * discount_rate / 10_000
-        // freelancer receives:  amount - discount_amount
-        // LP gets back on paid: amount  (earns the discount as yield)
 
         let discount_amount = invoice.amount
             .checked_mul(discount_rate_as_i128(invoice.discount_rate))
@@ -147,16 +129,11 @@ impl InvoiceLiquidityContract {
 
         let freelancer_payout = invoice.amount - discount_amount;
 
-        let token = usdc_client(&env);
+        let token = TokenClient::new(&env, &invoice.token);
         let contract_address = env.current_contract_address();
 
-        // Step 1: LP sends full invoice amount to this contract
         token.transfer(&funder, &contract_address, &invoice.amount);
-
-        // Step 2: Contract immediately pays out (amount - discount) to freelancer
         token.transfer(&contract_address, &invoice.freelancer, &freelancer_payout);
-
-        // --- Update invoice state ---
 
         let now = env.ledger().timestamp();
 
@@ -177,14 +154,8 @@ impl InvoiceLiquidityContract {
     // ----------------------------------------------------------------
     // mark_paid
     //
-    // Called by the payer to settle the invoice in full.
-    //
-    // The payer sends the full invoice amount to this contract.
-    // The contract releases it to the LP — who now holds:
-    //   - their original principal back
-    //   - plus the discount they kept in escrow = their yield
-    //
-    // Only the registered payer can call this function.
+    // Payer settles the invoice. Releases full amount + escrowed
+    // discount to the LP using the invoice's token.
     // ----------------------------------------------------------------
     pub fn mark_paid(
         env:        Env,
@@ -197,14 +168,13 @@ impl InvoiceLiquidityContract {
 
         let mut invoice = load_invoice(&env, invoice_id);
 
-        // Only the registered payer can mark it paid
         invoice.payer.require_auth();
 
         match invoice.status {
             InvoiceStatus::Pending   => return Err(ContractError::NotFunded),
             InvoiceStatus::Paid      => return Err(ContractError::AlreadyPaid),
             InvoiceStatus::Defaulted => return Err(ContractError::InvoiceDefaulted),
-            InvoiceStatus::Funded    => {} // correct state, continue
+            InvoiceStatus::Funded    => {}
         }
 
         let funder = invoice
@@ -212,24 +182,17 @@ impl InvoiceLiquidityContract {
             .clone()
             .ok_or(ContractError::NotFunded)?;
 
-        let token = usdc_client(&env);
+        let token = TokenClient::new(&env, &invoice.token);
         let contract_address = env.current_contract_address();
 
-        // Payer sends full invoice amount to the contract
         token.transfer(&invoice.payer, &contract_address, &invoice.amount);
 
-        // Calculate the discount amount that was kept in escrow
         let discount_amount = invoice.amount
             .checked_mul(discount_rate_as_i128(invoice.discount_rate))
             .unwrap_or(0)
             / 10_000;
 
-        // Contract releases the full amount + the escrowed discount to the LP
-        // LP receives: their escrowed discount + the payer's settlement
-        // Total = invoice.amount + discount_amount
         token.transfer(&contract_address, &funder, &(invoice.amount + discount_amount));
-
-        // --- Update invoice state ---
 
         invoice.status = InvoiceStatus::Paid;
         save_invoice(&env, &invoice);
@@ -243,15 +206,7 @@ impl InvoiceLiquidityContract {
     }
 
     // ----------------------------------------------------------------
-    // claim_yield
-    //
-    // Called by the LP after mark_paid has been called.
-    //
-    // In this contract design the yield is paid out automatically
-    // inside mark_paid — so claim_yield is a read function that
-    // returns how much yield the LP earned on a specific invoice.
-    //
-    // Useful for frontends to display LP earnings history.
+    // claim_yield — read-only, returns LP yield for a settled invoice
     // ----------------------------------------------------------------
     pub fn claim_yield(
         env:        Env,
@@ -264,7 +219,6 @@ impl InvoiceLiquidityContract {
 
         let invoice = load_invoice(&env, invoice_id);
 
-        // Only the funder can query their own yield
         if let Some(ref funder) = invoice.funder {
             funder.require_auth();
         } else {
@@ -272,15 +226,9 @@ impl InvoiceLiquidityContract {
         }
 
         match invoice.status {
-            InvoiceStatus::Pending | InvoiceStatus::Funded => {
-                // Not settled yet — yield is pending, return 0
-                Ok(0)
-            }
-            InvoiceStatus::Defaulted => {
-                Err(ContractError::InvoiceDefaulted)
-            }
+            InvoiceStatus::Pending | InvoiceStatus::Funded => Ok(0),
+            InvoiceStatus::Defaulted => Err(ContractError::InvoiceDefaulted),
             InvoiceStatus::Paid => {
-                // Yield = the discount amount the LP earned
                 let yield_amount = invoice.amount
                     .checked_mul(discount_rate_as_i128(invoice.discount_rate))
                     .unwrap_or(0)
@@ -307,14 +255,6 @@ impl InvoiceLiquidityContract {
 // ----------------------------------------------------------------
 // Private helpers
 // ----------------------------------------------------------------
-
-fn usdc_client(env: &Env) -> TokenClient<'_> {
-    let usdc_address: Address = env.storage()
-        .instance()
-        .get(&StorageKey::Token)
-        .expect("contract not initialized");
-    TokenClient::new(env, &usdc_address)
-}
 
 fn discount_rate_as_i128(rate: u32) -> i128 {
     rate as i128

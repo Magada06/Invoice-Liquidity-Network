@@ -13,4 +13,5 @@ pub enum ContractError {
     InvalidDueDate       = 8,
     InvoiceDefaulted     = 9,
     NothingToClaim       = 10,
+    UnapprovedToken      = 11,
 }
